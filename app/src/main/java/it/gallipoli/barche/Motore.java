@@ -20,6 +20,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +45,8 @@ public class Motore {
     static final int SBIADISCI_DOPO_MIN = 120;
     static final long PAUSA_TRA_RICHIESTE_MS = 800;
     static final int STORICO_ORE = 24;
+    /** Una barca che non e' piu' segnalata ne' da VesselFinder ne' da MarineTraffic sparisce dopo questi minuti. */
+    static final int SPARISCI_DOPO_MIN = 30;
     static final boolean USA_MARINETRAFFIC = true;
     static final int POLL_MARINETRAFFIC_S = 180;
     static final boolean ARRIVI = true;
@@ -120,6 +123,10 @@ public class Motore {
     private Map<Long, JSONObject> barche = new HashMap<>();
     private Map<Long, JSONObject> schede = new HashMap<>();
     private Map<Long, JSONObject> storico = new HashMap<>();
+    // VesselFinder (da dicembre 2026): la mappa manda un codice di 5 byte per barca, non piu' l'MMSI.
+    // codice -> scheda click3 (con MMSI, nome, misure...), salvato su disco: ogni barca si chiede una volta sola.
+    private final Map<Long, JSONObject> codiciVf = new HashMap<>();
+    private final Map<Long, Long> codiceDi = new HashMap<>();          // MMSI -> codice
     private Map<String, JSONObject> mt = new HashMap<>();
     private final Map<String, double[]> fotoMt = new HashMap<>();     // id -> {t, ar (NaN = nessuna)}
     private List<JSONObject> arrivi = new ArrayList<>();
@@ -269,7 +276,90 @@ public class Motore {
         return "";
     }
 
+    /** Formato "mp3": ogni barca ha un codice di 5 byte (4 byte + 1 byte alto) seguito da latitudine e
+     *  longitudine (interi a 32 bit, gradi x 600000). Restituisce codice -> {lat, lon}. */
+    static Map<Long, double[]> decodificaMp3(byte[] d, double s, double n, double w, double e) {
+        Map<Long, double[]> out = new LinkedHashMap<>();
+        ByteBuffer bb = ByteBuffer.wrap(d).order(ByteOrder.BIG_ENDIAN);
+        int i = 5;
+        while (i + 8 <= d.length) {
+            double lat = bb.getInt(i) / 600000.0, lon = bb.getInt(i + 4) / 600000.0;
+            if (s <= lat && lat <= n && w <= lon && lon <= e) {
+                long codice = ((long) (d[i - 1] & 0xFF) << 32) | (bb.getInt(i - 5) & 0xFFFFFFFFL);
+                out.put(codice, new double[]{lat, lon});
+                i += 8;
+                continue;
+            }
+            i++;
+        }
+        return out;
+    }
+
+    /** Scheda VesselFinder dal codice della mappa (con l'MMSI dentro); in memoria e su disco. */
+    private JSONObject schedaDaCodice(long codice) {
+        synchronized (lock) { if (codiciVf.containsKey(codice)) return codiciVf.get(codice); }
+        try {
+            JSONObject d = new JSONObject(new String(vfGet(VF + "/api/pub/click3/" + codice), "UTF-8"));
+            long mmsi = d.optLong("mmsi", 0);
+            if (mmsi < 100000000L || mmsi > 999999999L) return null;
+            synchronized (lock) {
+                codiciVf.put(codice, d);
+                codiceDi.put(mmsi, codice);
+            }
+            salvaCodici();
+            aspetta(300);
+            return d;
+        } catch (Exception ex) {
+            log("VesselFinder click3/" + codice + ": " + ex);
+            return null;
+        }
+    }
+
+    private void salvaCodici() {
+        Map<Long, JSONObject> copia;
+        synchronized (lock) { copia = new HashMap<>(codiciVf); }
+        salvaMappa(new File(cacheDir, "codici_vf.json"), copia);
+    }
+
     Map<Long, JSONObject> scaricaPosizioni() throws Exception {
+        try {
+            Map<Long, JSONObject> b = scaricaPosizioniMp3();
+            if (!b.isEmpty()) return b;
+        } catch (Exception ex) {
+            log("VesselFinder mp3: " + ex);
+        }
+        return scaricaPosizioniVecchie();
+    }
+
+    /** Posizioni dal formato nuovo (api/pub/mp3) + MMSI dalle schede click3. */
+    Map<Long, JSONObject> scaricaPosizioniMp3() throws Exception {
+        double mlat = (area.nord - area.sud) * 0.05, mlon = (area.est - area.ovest) * 0.05;
+        double s = area.sud - mlat, n = area.nord + mlat, w = area.ovest - mlon, e = area.est + mlon;
+        String b6 = (long) Math.floor(w * 600000) + "%2C" + (long) Math.floor(s * 600000) + "%2C"
+                + (long) Math.floor(e * 600000) + "%2C" + (long) Math.floor(n * 600000);
+        String url = VF + "/api/pub/mp3?bbox=" + b6 + "&zoom=13&mmsi=0&ref="
+                + String.format(Locale.US, "%.8f", new Random().nextDouble() * 99999) + "&mcbe=1";
+        Map<Long, double[]> pos = decodificaMp3(vfGet(url), s, n, w, e);
+        Map<Long, JSONObject> out = new HashMap<>();
+        int senza = 0;
+        for (Map.Entry<Long, double[]> p : pos.entrySet()) {
+            if (fermo) break;
+            JSONObject sc = schedaDaCodice(p.getKey());
+            if (sc == null) { senza++; continue; }
+            long mmsi = sc.getLong("mmsi");
+            JSONObject o = new JSONObject();
+            o.put("mmsi", mmsi); o.put("lat", p.getValue()[0]); o.put("lon", p.getValue()[1]);
+            String nome = sc.optString("name", "");
+            o.put("name", nome.equals("null") ? "" : nome);
+            out.put(mmsi, o);
+        }
+        if (senza > 0) log("VesselFinder mp3: " + senza + " barche senza scheda (riprovo al prossimo giro)");
+        if (pos.isEmpty()) throw new Exception("nessuna barca nella risposta di api/pub/mp3");
+        return out;
+    }
+
+    /** Formato precedente (mp2 / vesselsonmap): resta come riserva. */
+    Map<Long, JSONObject> scaricaPosizioniVecchie() throws Exception {
         double mlat = (area.nord - area.sud) * 0.05, mlon = (area.est - area.ovest) * 0.05;
         double s = area.sud - mlat, n = area.nord + mlat, w = area.ovest - mlon, e = area.est + mlon;
         String b6 = (long) Math.floor(w * 600000) + "," + (long) Math.floor(s * 600000) + ","
@@ -294,7 +384,18 @@ public class Motore {
         throw new Exception(err != null ? err : "nessuna risposta");
     }
 
-    static JSONObject scaricaScheda(long mmsi) {
+    JSONObject scaricaScheda(long mmsi) {
+        Long codice;
+        synchronized (lock) { codice = codiceDi.get(mmsi); }
+        if (codice != null) {
+            try {
+                JSONObject d = new JSONObject(new String(vfGet(VF + "/api/pub/click3/" + codice), "UTF-8"));
+                if (d.optLong("mmsi", 0) == mmsi) {
+                    synchronized (lock) { codiciVf.put(codice, d); }
+                    return d;
+                }
+            } catch (Exception ignored) { }
+        }
         String[] paths = {"/api/pub/click/" + mmsi, "/api/embed/v5/click/" + mmsi};
         for (String p : paths) {
             try {
@@ -782,6 +883,10 @@ public class Motore {
     private void caricaCache() {
         schede = caricaMappa(new File(cacheDir, "schede_v3.json"));
         storico = caricaMappa(new File(cacheDir, "storico.json"));
+        for (Map.Entry<Long, JSONObject> e : caricaMappa(new File(cacheDir, "codici_vf.json")).entrySet()) {
+            long mmsi = e.getValue().optLong("mmsi", 0);
+            if (mmsi > 0) { codiciVf.put(e.getKey(), e.getValue()); codiceDi.put(mmsi, e.getKey()); }
+        }
         caricaMt();
     }
 
@@ -928,9 +1033,14 @@ public class Motore {
                     JSONObject sc = schede.containsKey(m) ? schede.get(m) : new JSONObject();
                     JSONObject r = abb.containsKey(m) ? mt.get(abb.get(m)) : null;
                     List<Double> stime = new ArrayList<>();
+                    // MarineTraffic conta solo se letto da poco (non i dati salvati di una sessione vecchia)
+                    if (r != null && ora - r.getDouble("letto") > SPARISCI_DOPO_MIN * 60) r = null;
+                    // non piu' segnalata ne' da VesselFinder ne' da MarineTraffic da oltre 30 minuti: sparisce
+                    if (!barche.containsKey(m) && r == null && ora - b.optDouble("seen", 0) > SPARISCI_DOPO_MIN * 60) continue;
                     if (sc.has("ts") && !sc.isNull("ts")) {
                         double ts = sc.optDouble("ts", Double.NaN);
-                        if (!Double.isNaN(ts)) stime.add((ora - ts) / 60);
+                        // un orario "nel futuro" vuol dire orologio del dispositivo sbagliato: non lo uso
+                        if (!Double.isNaN(ts) && ts <= ora + 120) stime.add((ora - ts) / 60);
                     }
                     if (r != null) stime.add(r.getInt("elapsed") + (ora - r.getDouble("letto")) / 60);
                     if (!barche.containsKey(m)) stime.add((ora - b.optDouble("seen", ora)) / 60);
@@ -963,6 +1073,7 @@ public class Motore {
                     String sid = e.getKey();
                     if (usati.contains(sid)) continue;
                     JSONObject r = e.getValue();
+                    if (ora - r.getDouble("letto") > SPARISCI_DOPO_MIN * 60) continue;    // lettura MarineTraffic vecchia
                     int eta = r.getInt("elapsed") + (int) ((ora - r.getDouble("letto")) / 60);
                     if (eta > STORICO_ORE * 60) continue;
                     double[] fm = fotoMt.get(sid);
